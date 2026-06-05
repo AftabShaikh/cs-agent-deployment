@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Copilot Studio Chat</title>
+  <script src="https://cdn.botframework.com/botframework-webchat/latest/webchat.js"></script>
+  <script src="https://alcdn.msauth.net/browser/2.32.0/js/msal-browser.min.js"></script>
+  <style>
+    html, body { height: 100%; margin: 0; padding: 0; font-family: "Segoe UI", sans-serif; }
+    #header { background: #0b556a; color: white; height: 44px; display: flex; align-items: center; padding: 0 16px; justify-content: space-between; }
+    #webchat { height: calc(100% - 44px); }
+    #loginBtn, #logoutBtn { background: white; color: #0b556a; border: none; padding: 4px 14px; cursor: pointer; border-radius: 3px; font-size: 13px; }
+    #logoutBtn { display: none; background: #c72e2e; color: white; }
+  </style>
+</head>
+<body>
+  <div id="header">
+    <span>Copilot Studio Chat</span>
+    <span>
+      <span id="userName" style="font-size:13px;margin-right:8px;"></span>
+      <button id="loginBtn" onclick="signIn()">Sign in</button>
+      <button id="logoutBtn" onclick="signOut()">Sign out</button>
+    </span>
+  </div>
+  <div id="webchat" role="main"></div>
+
+  <script>
+    // Values are injected by server.js from .env at request time
+    const CLIENT_ID      = '{{CLIENT_ID}}';
+    const TENANT_ID      = '{{TENANT_ID}}';
+    const TOKEN_ENDPOINT = '{{TOKEN_ENDPOINT}}';
+
+    const msalInstance = new msal.PublicClientApplication({
+      auth: { clientId: CLIENT_ID, authority: `https://login.microsoftonline.com/${TENANT_ID}` },
+      cache: { cacheLocation: 'sessionStorage' }
+    });
+
+    function getOAuthCardResourceUri(activity) {
+      const att = activity?.attachments?.[0];
+      if (att?.contentType === 'application/vnd.microsoft.card.oauth' &&
+          att?.content?.tokenExchangeResource) {
+        return att.content.tokenExchangeResource.uri;
+      }
+    }
+
+    async function signIn() {
+      await msalInstance.loginPopup({ scopes: ['openid', 'profile', 'User.Read'] });
+      location.reload();
+    }
+
+    async function signOut() {
+      await msalInstance.logoutPopup({ account: msalInstance.getActiveAccount() });
+      location.reload();
+    }
+
+    async function renderWebChat() {
+      const accounts = msalInstance.getAllAccounts();
+      const userId = accounts[0]?.localAccountId?.substring(0, 36)
+                  ?? (Math.random() + Date.now()).toString().substring(0, 36);
+
+      if (accounts[0]) {
+        msalInstance.setActiveAccount(accounts[0]);
+        document.getElementById('userName').textContent = accounts[0].name;
+        document.getElementById('loginBtn').style.display = 'none';
+        document.getElementById('logoutBtn').style.display = 'inline';
+      }
+
+      // Fetch Direct Line token and regional endpoint in parallel
+      const envBase = TOKEN_ENDPOINT.slice(0, TOKEN_ENDPOINT.indexOf('/powervirtualagents'));
+      const apiVer  = TOKEN_ENDPOINT.split('api-version=')[1];
+      const [{ token }, channelSettings] = await Promise.all([
+        fetch(TOKEN_ENDPOINT).then(r => r.json()),
+        fetch(`${envBase}/powervirtualagents/regionalchannelsettings?api-version=${apiVer}`).then(r => r.json())
+      ]);
+
+      const directLine = window.WebChat.createDirectLine({
+        domain: `${channelSettings.channelUrlsById.directline}v3/directline`,
+        token
+      });
+
+      // SSO middleware: when the bot sends an OAuthCard, silently exchange
+      // the signed-in user's Entra ID token so no manual login is required.
+      const store = window.WebChat.createStore({}, () => next => action => {
+        if (action.type === 'DIRECT_LINE/INCOMING_ACTIVITY') {
+          const { activity } = action.payload;
+          const resourceUri = activity.from?.role === 'bot' && getOAuthCardResourceUri(activity);
+          if (resourceUri) {
+            msalInstance.acquireTokenSilent({ scopes: [resourceUri], account: msalInstance.getActiveAccount() })
+              .then(({ accessToken }) => {
+                const c = JSON.parse(atob(accessToken.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));
+                console.log('[SSO] resourceUri:', resourceUri, '| token aud:', c.aud, '| iss:', c.iss);
+                const att = activity.attachments[0].content;
+                directLine.postActivity({
+                  type: 'invoke',
+                  name: 'signin/tokenExchange',
+                  value: { id: att.tokenExchangeResource.id, connectionName: att.connectionName, token: accessToken },
+                  from: { id: userId, role: 'user' }
+                }).subscribe(
+                  id => { console.log('[SSO] tokenExchange result:', id); if (id === 'retry') next(action); },
+                  err => { console.error('[SSO] tokenExchange error:', err); next(action); }
+                );
+              })
+              .catch(err => { console.error('[SSO] acquireTokenSilent failed:', err.message); next(action); });
+            return;
+          }
+        }
+        return next(action);
+      });
+
+      window.WebChat.renderWebChat(
+        { directLine, store, userID: userId, styleOptions: { hideUploadButton: true } },
+        document.getElementById('webchat')
+      );
+    }
+
+    renderWebChat();
+  </script>
+</body>
+</html>
